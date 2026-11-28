@@ -18,6 +18,11 @@ typeset -g _ghprompt_branch_url=
 # Cache, per "repository branch" key: the record of the last fetch and when
 # the next fetch is due. Errors keep the last good record.
 typeset -gA _ghprompt_data _ghprompt_due _ghprompt_errors _ghprompt_error
+# Bumped when the cache changes: the prompt renders again.
+typeset -gi _ghprompt_gen=0
+typeset -g _ghprompt_stamp=
+# 1 when an integration gives the branch: the precmd hook does not ask git.
+typeset -gi _ghprompt_external=0
 # The fetch in flight.
 typeset -gi _ghprompt_fd=0 _ghprompt_fd_started=0
 typeset -g _ghprompt_fd_key= _ghprompt_fd_workdir=
@@ -135,6 +140,7 @@ _ghprompt_cache_get() {
 _ghprompt_cache_put() {
   _ghprompt_data[$1]=$2
   _ghprompt_due[$1]=$3
+  (( _ghprompt_gen++ ))
 }
 
 # Sets the GHPROMPT_PR* parameters from the cached record of key $2.
@@ -216,7 +222,7 @@ _ghprompt_render() {
 }
 
 _ghprompt_clear() {
-  _ghprompt_workdir= _ghprompt_branch= _ghprompt_repo=
+  _ghprompt_workdir= _ghprompt_branch= _ghprompt_repo= _ghprompt_stamp=
   _ghprompt_ctx=() _ghprompt_branch_url=
   GHPROMPT_BRANCH= GHPROMPT_PR= GHPROMPT_ISSUES= GHPROMPT_INFO=
   GHPROMPT_PR_NUMBER= GHPROMPT_PR_STATE= GHPROMPT_PR_URL=
@@ -337,12 +343,17 @@ _ghprompt_update() {
   emulate -L zsh
   _ghprompt_repo_url $1
   _ghprompt_workdir=$1 _ghprompt_branch=$2 _ghprompt_repo=$REPLY
-  _ghprompt_render $1 $2 "$_ghprompt_repo"
+  local stamp="$_ghprompt_gen $1 $2"
+  if [[ $stamp != $_ghprompt_stamp ]]; then
+    _ghprompt_render $1 $2 "$_ghprompt_repo"
+    _ghprompt_stamp=$stamp
+  fi
   _ghprompt_fetch $1 $2 "$_ghprompt_repo"
 }
 
 _ghprompt_precmd() {
   emulate -L zsh
+  (( _ghprompt_external )) && return
   local -a info
   info=("${(@f)$(GIT_OPTIONAL_LOCKS=0 command git rev-parse --show-toplevel --abbrev-ref HEAD 2>/dev/null)}")
   if (( $#info != 2 )) || [[ -z $info[1] || $info[2] == HEAD ]]; then
@@ -365,6 +376,7 @@ _ghprompt_preexec() {
 ghprompt_refresh() {
   _ghprompt_repos=()
   _ghprompt_due=()
+  (( _ghprompt_gen++ ))
 }
 
 # Links issues to the current branch: ghprompt_issue 12 [ABC-3 ...].
@@ -432,5 +444,23 @@ ghprompt_status() {
   fi
 }
 
+# Runs once, before the first prompt: the user's config is loaded.
+_ghprompt_setup() {
+  emulate -L zsh
+  add-zsh-hook -d precmd _ghprompt_setup
+  local -a list
+  local name
+  zstyle -a ':ghprompt:setup' integrations list || list=(p10k omz vcs_info)
+  for name in $list; do
+    (( $+functions[_ghprompt_${name}_setup] )) && _ghprompt_${name}_setup
+  done
+  return 0
+}
+
+source $_ghprompt_root/integrations/p10k.zsh
+source $_ghprompt_root/integrations/omz.zsh
+source $_ghprompt_root/integrations/vcs_info.zsh
+
+add-zsh-hook precmd _ghprompt_setup
 add-zsh-hook precmd _ghprompt_precmd
 add-zsh-hook preexec _ghprompt_preexec
