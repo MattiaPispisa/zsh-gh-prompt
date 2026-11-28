@@ -7,16 +7,24 @@ fake_gh
 
 # --- the background job -----------------------------------------------------
 
-FAKE_GH_OUT="pr 12 OPEN $R/pull/12" _ghprompt_job /w issues/5 github.com/o/r > $TMP/out
-assert_equal "ok${T}12${T}OPEN${T}$R/pull/12" "$(<$TMP/out)" "job: a pull request"
+make_repo $TMP/repo issues/5
+
+FAKE_GH_OUT="pr 12 OPEN $R/pull/12" _ghprompt_job $TMP/repo issues/5 github.com/o/r 1 > $TMP/out
+assert_equal "ok${T}12${T}OPEN${T}$R/pull/12${T}${T}" "$(<$TMP/out)" "job: a pull request"
 assert_equal "pr list --repo github.com/o/r --head issues/5 --state all --limit 1" \
   "${$(<$TMP/gh.log)%% --json*}" "job: gh arguments"
 
-FAKE_GH_OUT= _ghprompt_job /w issues/5 github.com/o/r > $TMP/out
-assert_equal miss "$(<$TMP/out)" "job: no pull request"
+FAKE_GH_OUT= _ghprompt_job $TMP/repo issues/5 github.com/o/r 1 > $TMP/out
+assert_equal "miss${T}${T}${T}${T}${T}" "$(<$TMP/out)" "job: no pull request"
 
-FAKE_GH_EXIT=1 FAKE_GH_ERR=$'HTTP 502\nBad gateway' _ghprompt_job /w issues/5 github.com/o/r > $TMP/out
+FAKE_GH_EXIT=1 FAKE_GH_ERR=$'HTTP 502\nBad gateway' _ghprompt_job $TMP/repo issues/5 github.com/o/r 1 > $TMP/out
 assert_equal "error${T}HTTP 502 Bad gateway" "$(<$TMP/out)" "job: an error, on one line"
+
+rm $TMP/gh.log
+_ghprompt_job $TMP/repo issues/5 github.com/o/r 0 > $TMP/out
+assert_equal "none${T}${T}${T}${T}${T}" "$(<$TMP/out)" "job: pull request not asked"
+[[ ! -e $TMP/gh.log ]]
+assert_equal 0 $? "job: no gh call when not asked"
 
 # --- the cache --------------------------------------------------------------
 

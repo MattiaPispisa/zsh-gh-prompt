@@ -22,7 +22,7 @@ typeset -gA _ghprompt_data _ghprompt_due _ghprompt_errors _ghprompt_error
 typeset -gi _ghprompt_fd=0 _ghprompt_fd_started=0
 typeset -g _ghprompt_fd_key= _ghprompt_fd_workdir=
 
-typeset -g GHPROMPT_BRANCH= GHPROMPT_PR= GHPROMPT_INFO=
+typeset -g GHPROMPT_BRANCH= GHPROMPT_PR= GHPROMPT_ISSUES= GHPROMPT_INFO=
 typeset -g GHPROMPT_PR_NUMBER= GHPROMPT_PR_STATE= GHPROMPT_PR_URL=
 
 # Splits a git remote URL. reply=(scheme host repo-path); fails when the
@@ -162,39 +162,97 @@ _ghprompt_render_pr() {
     "s:$label" "c:${colors[$GHPROMPT_PR_STATE]:-default}" "u:${GHPROMPT_PR_URL//\%/%%}"
 }
 
+# Sets GHPROMPT_ISSUES: the issues closed by the pull request and the issues
+# linked with ghprompt_issue, except the one already linked in the branch.
+_ghprompt_render_issues() {
+  emulate -L zsh -o extended_glob
+  local workdir=$1 repo=$2
+  GHPROMPT_ISSUES=
+  zstyle -T ":ghprompt:issues:$workdir" enabled || return 0
+  _ghprompt_cache_get $3
+  local -a rec=("${(@ps:\t:)REPLY}") urls labels
+  local -A seen
+  local item n u label
+  [[ -n $_ghprompt_branch_url ]] && seen[${(L)_ghprompt_branch_url}]=1
+  for item in ${=rec[5]-}; do
+    n=${item%%=*} u=${item#*=}
+    (( ${+seen[${(L)u}]} )) && continue
+    seen[${(L)u}]=1
+    label="#$n"
+    # An issue of another repository: owner/repo#n.
+    [[ ${(L)u} == ${(L)repo}/* ]] || label="${${u#*://*/}%/issues/*}#$n"
+    urls+=($u) labels+=($label)
+  done
+  for n in ${=rec[6]-}; do
+    _ghprompt_issue_url $workdir "$repo" $n || continue
+    u=$REPLY
+    (( ${+seen[${(L)u}]} )) && continue
+    seen[${(L)u}]=1
+    [[ $n == <-> ]] && label="#$n" || label=$n
+    urls+=($u) labels+=($label)
+  done
+  (( $#urls )) || return 0
+
+  local max format
+  local -a parts
+  zstyle -s ":ghprompt:issues:$workdir" max max || max=1
+  (( max > 0 && max < $#urls )) || max=$#urls
+  for n in {1..$max}; do
+    _ghprompt_link $urls[n] ${labels[n]//\%/%%}
+    parts+=($REPLY)
+  done
+  (( $#urls > max )) && parts+=("+$(( $#urls - max ))")
+  zstyle -s ":ghprompt:issues:$workdir" format format || format='→ %i'
+  zformat -f GHPROMPT_ISSUES $format "i:${(j: :)parts}"
+}
+
 _ghprompt_render() {
   emulate -L zsh
   _ghprompt_branch_link $1 $2 "$3"
   _ghprompt_render_pr $1 "$3 $2"
-  local -a parts=($GHPROMPT_PR)
+  _ghprompt_render_issues $1 "$3" "$3 $2"
+  local -a parts=($GHPROMPT_PR $GHPROMPT_ISSUES)
   GHPROMPT_INFO=${(j: :)parts}
 }
 
 _ghprompt_clear() {
   _ghprompt_workdir= _ghprompt_branch= _ghprompt_repo=
   _ghprompt_ctx=() _ghprompt_branch_url=
-  GHPROMPT_BRANCH= GHPROMPT_PR= GHPROMPT_INFO=
+  GHPROMPT_BRANCH= GHPROMPT_PR= GHPROMPT_ISSUES= GHPROMPT_INFO=
   GHPROMPT_PR_NUMBER= GHPROMPT_PR_STATE= GHPROMPT_PR_URL=
 }
 
-# Prints one tab-separated record for branch $2 of repository $3
-# (host/owner/repo): "ok number state url", "miss" when the branch has no
-# pull request, or "error message".
+# Prints one tab-separated record for branch $2 of workdir $1, repository $3
+# (host/owner/repo):
+#   status  ok, miss (no pull request), none (not asked: $4 is 0) or error
+#   number, state, URL of the pull request (error: the message)
+#   issues closed by the pull request, as "number=url ..."
+#   issues linked with ghprompt_issue, space separated
 _ghprompt_job() {
   emulate -L zsh
-  local branch=$2 repo=$3 out line
-  local -a rec=(miss)
-  if out=$(GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_SPINNER_DISABLED=1 \
-      command gh pr list --repo $repo --head $branch --state all --limit 1 \
-      --json number,state,isDraft,url \
-      --jq '.[0] // empty | "pr \(.number) \(if .isDraft then "DRAFT" else .state end) \(.url)"' \
-      2>&1); then
-    for line in ${(f)out}; do
-      [[ $line == pr\ * ]] && rec=(ok ${${=line}[2,4]})
-    done
-  else
-    rec=(error "${${out//[[:cntrl:]]/ }[1,200]}")
+  local workdir=$1 branch=$2 repo=$3 want_pr=$4 out line
+  local -a rec=(none) issues linked
+  if (( want_pr )); then
+    if out=$(GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_SPINNER_DISABLED=1 \
+        command gh pr list --repo $repo --head $branch --state all --limit 1 \
+        --json number,state,isDraft,url,closingIssuesReferences \
+        --jq '.[0] // empty | "pr \(.number) \(if .isDraft then "DRAFT" else .state end) \(.url)", (.closingIssuesReferences[]? | "issue \(.number) \(.url)")' \
+        2>&1); then
+      rec=(miss)
+      for line in ${(f)out}; do
+        case $line in
+          (pr\ *) rec=(ok ${${=line}[2,4]}) ;;
+          (issue\ *) issues+=("${${=line}[2]}=${${=line}[3]}") ;;
+        esac
+      done
+    else
+      print -r -- "error"$'\t'"${${out//[[:cntrl:]]/ }[1,200]}"
+      return
+    fi
   fi
+  linked=(${(f)"$(GIT_OPTIONAL_LOCKS=0 command git -C $workdir config --get-all "branch.$branch.ghprompt-issue" 2>/dev/null)"})
+  rec[5]=${(j: :)issues}
+  rec[6]=${(j: :)linked}
   print -r -- ${(pj:\t:)rec}
 }
 
@@ -206,7 +264,7 @@ _ghprompt_store() {
   zstyle -s ":ghprompt:pr:$workdir" ttl ttl || ttl=60
   zstyle -s ":ghprompt:pr:$workdir" miss-ttl miss_ttl || miss_ttl=$ttl
   case $rec[1] in
-    (ok)
+    (ok|none)
       _ghprompt_errors[$key]=0
       _ghprompt_cache_put $key $3 $(( EPOCHSECONDS + ttl ))
       ;;
@@ -236,8 +294,13 @@ _ghprompt_close() {
 _ghprompt_fetch() {
   emulate -L zsh
   local workdir=$1 branch=$2 repo=$3 key="$3 $2"
-  [[ -o zle && -n $repo ]] && (( $+commands[gh] )) || return 0
-  zstyle -T ":ghprompt:pr:$workdir" enabled || return 0
+  [[ -o zle && -n $repo ]] || return 0
+  local -i want_pr=0
+  if (( $+commands[gh] )) && { zstyle -T ":ghprompt:pr:$workdir" enabled \
+      || zstyle -T ":ghprompt:issues:$workdir" enabled }; then
+    want_pr=1
+  fi
+  (( want_pr )) || zstyle -T ":ghprompt:issues:$workdir" enabled || return 0
   if (( _ghprompt_fd )); then
     local timeout
     zstyle -s ":ghprompt:pr:$workdir" timeout timeout || timeout=30
@@ -247,7 +310,7 @@ _ghprompt_fetch() {
   fi
   (( EPOCHSECONDS >= ${_ghprompt_due[$key]:-0} )) || return 0
   _ghprompt_fd_key=$key _ghprompt_fd_workdir=$workdir _ghprompt_fd_started=$EPOCHSECONDS
-  exec {_ghprompt_fd}< <(_ghprompt_job $workdir $branch ${repo#*://})
+  exec {_ghprompt_fd}< <(_ghprompt_job $workdir $branch ${repo#*://} $want_pr)
   zle -F $_ghprompt_fd _ghprompt_on_ready
 }
 
@@ -302,6 +365,54 @@ _ghprompt_preexec() {
 ghprompt_refresh() {
   _ghprompt_repos=()
   _ghprompt_due=()
+}
+
+# Links issues to the current branch: ghprompt_issue 12 [ABC-3 ...].
+# No argument prints them, -d removes them. They live in the git config of
+# the repository, as branch.<name>.ghprompt-issue.
+ghprompt_issue() {
+  emulate -L zsh -o extended_glob
+  local -a info
+  info=("${(@f)$(command git rev-parse --show-toplevel --abbrev-ref HEAD 2>/dev/null)}")
+  if (( $#info != 2 )) || [[ -z $info[1] || $info[2] == HEAD ]]; then
+    print -u2 -r -- "ghprompt_issue: not on a git branch"
+    return 1
+  fi
+  local workdir=$info[1] branch=$info[2] issue
+  local name="branch.$branch.ghprompt-issue"
+  case ${1-} in
+    ('')
+      command git -C $workdir config --get-all $name
+      return 0
+      ;;
+    (-h|--help)
+      print -r -- "usage: ghprompt_issue [ISSUE...] | -d"
+      return 0
+      ;;
+    (-d|--delete)
+      command git -C $workdir config --unset-all $name
+      ;;
+    (*)
+      for issue; do
+        if [[ $issue != [^-[:space:]][^[:space:]]# ]]; then
+          print -u2 -r -- "ghprompt_issue: not an issue: $issue"
+          return 1
+        fi
+      done
+      command git -C $workdir config --unset-all $name
+      for issue; do command git -C $workdir config --add $name $issue || return; done
+      ;;
+  esac
+
+  # Show the change on the next prompt, without waiting for a fetch.
+  _ghprompt_repo_url $workdir
+  local key="$REPLY $branch"
+  _ghprompt_cache_get $key
+  local -a rec=("${(@ps:\t:)REPLY}")
+  [[ -n $rec[1] ]] || rec=(none)
+  rec[6]=${(j: :)${(f)"$(command git -C $workdir config --get-all $name)"}}
+  _ghprompt_cache_put $key ${(pj:\t:)rec} ${_ghprompt_due[$key]:-0}
+  return 0
 }
 
 # Prints what the plugin knows about the current branch.
